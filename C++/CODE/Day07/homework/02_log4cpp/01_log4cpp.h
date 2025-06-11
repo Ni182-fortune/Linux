@@ -1,11 +1,14 @@
 #ifndef LOGGER_H
 #define LOGGER_H
 
+#include <iostream>
 #include <log4cpp/OstreamAppender.hh>
+#include <log4cpp/FileAppender.hh>
 #include <log4cpp/PatternLayout.hh>
 #include <log4cpp/Category.hh>
 #include <string>
 
+using namespace std;
 using namespace log4cpp;
 
 #define LOG_WARN(msg) Logger::getInstance()->warn(__FILE__, __LINE__, __func__, msg)
@@ -15,11 +18,10 @@ using namespace log4cpp;
 
 class Logger {
 public:
-    void warn(const char* file, int line, const char* func, const std::string& msg);
-    void error(const char* file, int line, const char* func, const std::string& msg);
-    void debug(const char* file, int line, const char* func, const std::string& msg);
-    void info(const char* file, int line, const char* func, const std::string& msg);
-
+    void warn(const char * file, int line, const char * func, const char * msg);
+    void error(const char * file, int line, const char * func, const char * msg);
+    void debug(const char * file, int line, const char * func, const char * msg);
+    void info(const char * file, int line, const char * func, const char * msg);
     static Logger* getInstance();
     static void destroy();
 
@@ -30,10 +32,7 @@ private:
     Logger& operator=(const Logger&) = delete;
 
     static Logger* _pInstance;
-    Category* _category;
-    PatternLayout* _layout;
-    OstreamAppender* _consoleAppender;
-    Appender* _fileAppender;
+    static Category *_root;
 };
 
 #endif

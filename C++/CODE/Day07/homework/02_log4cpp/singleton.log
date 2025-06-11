@@ -1,0 +1,12 @@
+03_test.cpp7testthis is a warn message
+03_test.cpp11test2this is a info message
+03_test.cpp7testthis is a warn message
+03_test.cpp11test2this is a info message
+2025-06-11 20:38:37,536    [WARN]  03_test.cpp7test this is a warn message
+2025-06-11 20:38:37,537    [INFO]  03_test.cpp11test2 this is a info message
+2025-06-11 20:39:44,715  [WARN] 03_test.cpp7test this is a warn message 
+2025-06-11 20:39:44,716  [INFO] 03_test.cpp11test2 this is a info message 
+2025-06-11 20:41:39,848  [WARN] 03_test.cpp7test this is a warn message
+2025-06-11 20:41:39,848  [INFO] 03_test.cpp11test2 this is a info message
+2025-06-11 21:02:48,531  [WARN] 03_test.cpp7test this is a warn message
+2025-06-11 21:02:48,531  [INFO] 03_test.cpp11test2 this is a info message
