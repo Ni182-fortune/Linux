@@ -1,0 +1,60 @@
+#include <iostream>
+using std::cout;
+using std::endl;
+
+// 单例：
+// 1.全局该类只有一个实例对象，需要保证构造函数不能被任意调用
+// 2.需要提供一个静态的函数，将创建出来的对象或者存在的对象暴露给外界
+// 3.需要避免拷贝
+// 4.单例对象创建在堆区，会有new，也需要成对出现delete
+
+class Singleton{
+public:
+    // 获取单例的唯一入口
+    static Singleton *getInstance(){
+        if(_pInstance == nullptr){
+            // 在堆上创建唯一实例，仅执行一次
+            _pInstance = new Singleton();
+        }
+        return _pInstance;
+    }
+    
+    void print(){
+        cout << "Singleton::print()" << endl; 
+    }
+    
+    // 手动销毁单例对象 
+    // 用于安全销毁单例对象的公共接口
+    static void destroy(){
+        if(_pInstance){
+            delete _pInstance;
+            _pInstance = nullptr;
+        }
+    }
+
+    // 禁止单例对象的拷贝构造和赋值操作
+    // 保证单例的唯一性
+    Singleton(const Singleton & rhs) = delete;
+    Singleton & operator=(const Singleton & rhs) = delete;
+private:
+    // 阻止外部通过new Singleton()创建实例
+    Singleton(){}
+    // 不希望用户自己调用delete函数，我们进行封装
+    ~Singleton(){}
+    // 用于保存唯一的实例地址
+    static Singleton *_pInstance;
+};
+Singleton *Singleton::_pInstance = nullptr;
+
+void test(){
+    Singleton::getInstance()->print();
+    Singleton::destroy();
+    Singleton::destroy();
+}
+
+int main()
+{
+    test();
+    return 0;
+}
+
