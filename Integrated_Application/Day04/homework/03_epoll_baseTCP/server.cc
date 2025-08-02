@@ -102,6 +102,7 @@ int main()
                     if(net_fd < 0)
                     {
                         perror("net_fd");
+                        continue;
                     }
                     // 打印连接的信息
                     printf("con %d tcp [%s:%d --> %s:%d] has connected.\n",
@@ -124,7 +125,11 @@ int main()
                     ret = recv(fd, buf, sizeof(buf) - 1, 0); // 直接读取数据
                     if(ret <= 0)
                     {
-                        if(ret < 0)
+                        if(ret == 0)
+                        {
+                            printf("client %d 主动断开连接\n", fd);
+                        }
+                        else 
                             perror("recv");
 
                         // 连接已经断开,将其从红黑树上删除
@@ -136,7 +141,6 @@ int main()
                     else 
                     {
                         // 收发信息并打印
-                        ret = recv(fd, buf, sizeof(buf), 0);
                         printf("server recv %d bytes: %s\n", ret, buf);
                         ret = send(fd, buf, strlen(buf), 0);
                         printf("client recv %d bytes\n", ret);

@@ -19,11 +19,11 @@ int connect_to_server()
     serveraddr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     int ret = connect(client_fd, (const sockaddr*)&serveraddr, sizeof(serveraddr));
-    if(ret < 0)
+    if(ret <= 0)
     {
         perror("connect");
         close(client_fd);
-        return EXIT_FAILURE;
+        return -1;
     }
     printf("成功连接到服务器\n");
     return client_fd;
@@ -33,6 +33,8 @@ int main()
 {
 
     int client_fd = connect_to_server();
+    printf("client_fd = %d \n", client_fd);
+    /* exit(0); */
     // 初始连接失败时进入重连循环
     if(client_fd < 0)
     {
@@ -53,8 +55,9 @@ int main()
         FD_ZERO(&readset);
         FD_SET(STDIN_FILENO, &readset);
         FD_SET(client_fd, &readset);
-
-        int readynum = select(client_fd + 1, &readset, NULL, NULL, NULL);
+        
+        int max_fd = (client_fd > STDIN_FILENO) ? client_fd : STDIN_FILENO;
+        int readynum = select(max_fd + 1, &readset, NULL, NULL, NULL);
         if(readynum < 0)
         {
             perror("select");
@@ -85,7 +88,7 @@ int main()
         {
             memset(buf, 0, sizeof(buf));
             int ret = recv(client_fd, buf, sizeof(buf) - 1, 0);
-            if(ret < 0)
+            if(ret <= 0)
             {
                 printf("与服务器连接断开,尝试重新连接...\n");
                 close(client_fd);
@@ -108,10 +111,10 @@ int main()
                 // 重新执行整个负责监听的程序
                 continue;
             }
-            if(ret == 0)
-            {
-                break;
-            }
+            /* if(ret == 0) */
+            /* { */
+            /*     break; */
+            /* } */
             printf("client recv from server %d bytes\n, %s", ret, buf);
         }
     }
