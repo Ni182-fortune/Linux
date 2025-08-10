@@ -1,0 +1,109 @@
+Reactor中各个版本的功能、作用、演变过程
+
+一、ReactorV1版本:该版本的作用是为了将socket网络编程按照面向对象的形式进行封装，每个类的作用如下：
+(1)Socket类：将所有与套接字相关的操作全部封装到一个类中，将该类称为Socket类。包括：套接字的创建、套接字的关闭、套接字的获取。
+(2)InetAddress类：将所有与地址相关的操作全部封装到一个类中，包括：使用ip与port构建地址、也可以通过该类获取ip地址、获取port、
+获取数据成员struct sockaddr_in的指针
+(3)Acceptor类：将所有的与服务器相关的操作全部封装到该类中，包括：地址复用、端口复用、bind函数、listen函数、accept函数。
+(4)TcpConnection类：如果Acceptor类创建的对象调用accept函数有正确返回结果，就表明三次握手可以建立成功，就可以创建TcpConnection类的对象，
+就可以通过该对象进行数据的收发，接受数据封装函数receive与发送数据封装函数send。
+(5)SocketIO类：将所有的真正在底层进行收发数据的操作封装到一个类中，也就是更底层收发数据的操作,包括：readn(读n个字节)/writen(写n个字节)/readLine(读一行)
+以上就是第一个版本类的封装，那么以后就可以直接使用Acceptor创建对象，让服务器处于监听状态，然后使用该对象创建TcpConnection的对象，进行收发数据
+
+二、ReactorV2版本:该版本其实就是将epoll的代码添加到了V1版本中
+(1)这个版本增加了EventLoop类：该类的作用就是封装了epoll的三个函数，包括：epoll_create函数、epoll_ctl函数（监听文件描述符与取消监听）、epoll_wait函数
+以及两个事件，有新连接建立的事件handleNewConnection函数以及老的连接有数据发过来handleMessage函数
+
+三、ReactorV2.1版本：该版本的作用就是为了添加回调，目的是增加业务逻辑也不修改源代码EventLoop.cc
+那么在测试代码（main函数所在文件）中修改业务逻辑，也不用修改EventLoop.cc中的代码
+
+三个半事件
+(1)连接建立：包括服务器端被动接受连接（accept）和客户端主动发起连接（connect）。TCP连接一旦建立，客户端和服务端就是平等的，可以各自收发数据。
+(2)连接断开：包括主动断开（close、shutdown）和被动断开（read()返回0）。
+(3)消息到达：文件描述符可读。这是最为重要的一个事件，对它的处理方式决定了网络编程的风格（阻塞还是非阻塞，如何处理分包，应用层的缓冲如何设计等等）。
+
+三个半事件都是与连接相关的，所以应该注册给TcpConnection，但是TcpConnection是在EventLoop中创建的，所以需要先过渡给EventLoop，然后传递给TcpConnection
+三个事件在EventLoop中的数据成员与注册函数
+using TcpConnectionPtr = shared_ptr<TcpConnection>;
+using TcpConnectionCallback = function<void(const TcpConnectionPtr &)>;
+
+TcpConnectionCallback _onNewConnection;//连接建立
+TcpConnectionCallback _onMessage;//消息到达
+TcpConnectionCallback _onClose;//连接断开
+
+//三个事件的注册(为了提升效率，使用右值引用)
+void setNewConnectionCallback(TcpConnectionCallback &&cb);
+void setMessageCallback(TcpConnectionCallback &&cb);
+void setCloseCallback(TcpConnectionCallback &&cb);
+
+三个事件在TcpConnection中的数据成员、注册函数、执行函数
+using TcpConnectionPtr = shared_ptr<TcpConnection>;
+using TcpConnectionCallback = function<void(const TcpConnectionPtr &)>;
+
+TcpConnectionCallback _onNewConnection;//连接建立
+TcpConnectionCallback _onMessage;//消息到达
+TcpConnectionCallback _onClose;//连接断开
+
+//三个事件的注册
+void setNewConnectionCallback(const TcpConnectionCallback &cb);
+void setMessageCallback(const TcpConnectionCallback &cb);
+void setCloseCallback(const TcpConnectionCallback &cb);
+//三个事件的执行
+void handleNewConnectionCallback();
+void handleMessageCallback();
+void handleCloseCallback();
+
+四、ReactorV2.2版本：该版本是一个错误的版本，相对于V2.1版本而言，将TcpConnection中的注册函数中的const左值引用变成了右值引用
+这样只有第一个连接是正常的，其他连接获取的回调都是空的
+//三个事件的注册
+void setNewConnectionCallback(TcpConnectionCallback &&cb);
+void setMessageCallback(TcpConnectionCallback &&cb);
+void setCloseCallback(TcpConnectionCallback &&cb);
+
+五、ReactorV3版本：该版本的作用就是为了进一步封装，本质与V2.1版本没有任何区别
+封装了类TcpServer
+添加了数据成员：
+Acceptor _acceptor;
+EventLoop _loop;
+
+添加成员函数
+//服务器的启动与停止
+void start();
+void stop();
+
+//设置三个注册(三个回调函数一起注册)
+void setAllCallback(TcpConnectionCallback &&cb1, TcpConnectionCallback &&cb2, TcpConnectionCallback &&cb3);
+
+六、ReactorV4版本：该版本增加了线程池来处理复杂的业务逻辑，这样就增加了EventLoop与ThreadPool之间的通信，也就是线程之间的通信问题
+需要在EventLoop中添加用于通信的eventfd的相关操作
+int _evtfd;//用于通信的文件描述符
+vector<Functor> _pendings;//存放“任务”的容器
+mutex _mutex;//互斥锁
+
+成员函数
+//就是封装了write
+void wakeup();
+
+//封装的是read
+void handleRead();
+
+//封装了eventfd
+int createEventFd();
+
+//执行所有的“任务”
+void doPengdingFunctors();
+
+//添加任务，并且唤醒EventLoop线程
+void runInLoop(Functor &&cb);
+
+需要在TcpConnection中添加相应数据成员与成员函数，让TcpConnection对象知道EventLoop的存在，并将处理好之后的数据传递给EventLoop
+添加的数据成员
+EventLoop *_loop;//需要让TcpConnection知道EventLoop的存在
+
+成员函数
+explicit TcpConnection(int fd, EventLoop *loop);
+//该函数需要如何实现才能将数据msg发给EventLoop呢？真正要做的事情其实就是将msg传递给EventLoop,但是EventLoop没有发送数据的
+//能力，并且我们也不能凭空再造一个连接，因为收发数据应该是同一个连接,所以需要将指向连接的this指针以及要发送的数据msg以及
+发送数据能力的send函数都给EventLoop
+void sendInLoop(const string &msg)
+

@@ -1,0 +1,305 @@
+一、ReactorV1的整体逻辑
+
+这些代码实现了一个基于 TCP 协议的服务器端基础通信框架，整体流程如下：
+1.初始化 acceptor：
+	在 main 函数中创建 Acceptor 对象，指定端口（如 8000）
+	调用 acceptor.ready() 完成服务器初始化
+2.Acceptor 准备工作（ready() 函数）：
+	设置地址重用（setReuseAddr）和端口重用（setReusePort）
+	绑定地址端口（bind()）：将 Socket 与 InetAddress 关联
+	监听连接（listen()）：使 socket 进入监听状态
+3.等待客户端连接：
+	调用 acceptor.accept() <<"阻塞等待">>客户端连接
+	连接建立后返回新的通信文件描述符
+4.TCP 连接处理（TcpConnection）：
+	用新的文件描述符创建 TcpConnection 对象
+	内部通过 getLocalAddress() 和 getPeerAddress() 获取本地和客户端地址信息
+5.数据传输：
+	接收数据：receive() 调用 SocketIO 的 readline() 按行读取数据
+	发送数据：send() 调用 SocketIO 的 sendn() 保证数据完整发送
+6.连接管理：
+	isClosed() 检查连接是否断开
+	shutdown() 关闭写端，主动断开连接
+	toString() 返回连接的描述信息（本地与客户端地址端口）
+>>>>总结：	
+整个流程遵循 TCP 通信的经典模式：创建套接字 -> 绑定 -> 监听 -> 接受连接 -> 读写数据 -> 关闭连接，各组件分工明确，通过类封装了不同的功能模块。
+
+>>>>待改进的地方：以上TCP通信只适用单个客户端-服务器(单线程)的情况,而且还是阻塞式IO,无法满足并发的需求
+
+
+============================================================================================================
+
+二、ReactorV2的整体逻辑
+
+执行流程
+1. 初始化阶段（main 函数启动）
+	(1)创建 Acceptor 对象 
+	调用 Acceptor 构造函数，初始化 _addr（端口 8000，IP 默认为 0.0.0.0）和 _sock（创建 TCP 套接字，socket(AF_INET, SOCK_STREAM, 0)）
+	
+	(2)Acceptor::ready() 准备监听
+	在其内部依次执行
+	1.setReuseAddr允许端口释放后快速重用（避免 TIME_WAIT 状态导致的端口占用）
+	2.setReusePort：允许多个进程 / 线程绑定同一端口（提升多核利用率)
+	3.bind()：调用系统 bind 函数，将监听套接字与 _addr（8000 端口）绑定
+	4.listen()：调用系统 listen 函数，将套接字设为监听状态，允许最多 10000 个未完成连接（半连接队列）
+	
+	(3)创建 EventLoop 并注册回调
+	1.EventLoop 构造函数：调用 createEpollFd() 创建 epoll 实例（epoll_create1(0)）,
+	将 acceptor的监听套接字（_sock.fd()）通过 addEpollReadEvent 加入 epoll 监控（关注 EPOLLIN 事件）
+	2.setAllCallbacks：将用户定义的 onConnection（连接建立）、onMessage（消息到达）、onClose（连接关闭）回调保存到 EventLoop 成员变量中
+	
+2.事件循环阶段(loop.loop()启动)
+	(1)EventLoop::loop() 进入循环执行waitEpollFd(); // 阻塞等待事件
+	(2)waitEpollFd() 等待并处理事件，调用 epoll_wait 阻塞监控事件，最多等待 5000ms（超时返回 0）
+	<<epoll_wait返回值的处理：
+	1.若超时：打印 "epoll timeout" 后继续循环。
+	2.若被信号中断（EINTR）：忽略并重试。
+	3.若有事件触发（nready > 0）：遍历 _evtArr 处理事件：
+		事件源为监听套接字（fd == _acceptor.fd()）：调用 handleNewConnection() 处理新连接
+		事件源为已连接套接字：调用 handleMessage(fd) 处理数据
+		
+3.处理新连接(handleNewConnection())
+	(1)接收新连接：调用 _acceptor.accept()，内部执行系统 accept 函数获取新连接的文件描述符 netfd
+	(2)监控新连接：通过 addEpollReadEvent(netfd) 将 netfd 加入 epoll 监控（关注 EPOLLIN 事件）
+	(3)创建 TcpConnection：用 netfd 初始化 TcpConnection 对象（封装套接字、IO 操作、本地 / 对端地址）
+		本地地址：通过 getsockname 获取，保存到 _localAddr
+		对端地址：通过 getpeername 获取，保存到 _peerAddr
+	(4)绑定回调：调用 conn->setAllCallbacks，将 EventLoop 中保存的三个回调传递给 TcpConnection
+	(5)保存连接：将 TcpConnection 智能指针存入 _conns 映射表（fd - TcpConnectionPtr）(key-value)
+	(6)触发连接建立回调：调用 conn->handleNewConnectionCallback()，内部执行用户定义的 onConnection（打印连接信息）
+	
+4.处理消息（handleMessage(fd)）
+	(1)查找连接：从 _conns(map) 映射表中通过 fd 找到对应的 TcpConnectionPtr
+	(2)判断连接状态：调用 isClosed()，内部通过 SocketIO::recvPeek 探测对端是否关闭（recvPeek 返回 0 表示连接已关闭）
+		1.连接已关闭：
+			调用 handleCloseCallback()，执行用户 onClose 回调（打印关闭信息）
+			通过 delEpollReadEvent(fd) 从 epoll 监听红黑树中移除该 fd
+			从 _conns 中删除该连接（智能指针引用计数减 1，自动释放资源）
+		2.连接正常：
+		调用 handleMessageCallback()，执行用户 onMessage 回调：
+			conn->receive()：通过 SocketIO::readline 读取一行数据（最多 64KB）
+			回显逻辑：将读取的消息通过 conn->send() 发回对端（SocketIO::sendn 保证完整发送）
+			
+5. 连接关闭与资源释放
+	(1)主动关闭：若用户调用 conn->shutdown()，内部执行 _sock.shutdownWrite()（关闭写端，发送 FIN 包）
+	(2)被动关闭：对端关闭连接后，recvPeek 返回 0，触发 handleCloseCallback 流程，最终释放 TcpConnection 和套接字资源
+
+>>>>总结：
+通过以上流程，ReactorV2 实现了一个单线程的事件驱动 TCP 服务器，核心是通过 epoll 高效监控 IO 事件，并通过回调机制解耦网络框架与业务逻辑
+
+>>>>相当于V1的提升点：基于epoll的IO多路复用(事件循环) 与回调机制 连接状态管理	
+
+>>>>待改进的地方：可以引入线程池处理多线程问题 读写分离的问题
+
+
+============================================================================================================
+
+三、ReactorV3的整体逻辑
+
+1. 核心组件及职责
+	(1)TcpServer：对外提供服务器接口，整合Acceptor和EventLoop，负责启动服务和设置回调函数
+	(2)Acceptor：封装监听套接字的创建、绑定、监听和接受新连接，处理 TCP 三次握手
+	(3)EventLoop：事件循环核心，使用epoll管理文件描述符（监听套接字 + 连接套接字），分发事件到对应处理器
+	(4)TcpConnection：封装单个 TCP 连接，提供数据收发接口，并通过回调函数通知连接状态变化（建立、消息到达、关闭）
+	(5)Socket/SocketIO：底层套接字操作封装，Socket负责套接字基础操作，SocketIO负责数据读写（支持readn/sendn/readline）
+	(6)InetAddress：封装 IP 地址和端口，提供地址转换功能
+	
+2. 整体工作流程
+	(1)初始化：TcpServer创建Acceptor（初始化监听套接字）和EventLoop（初始化epoll）。
+	(2)设置回调：用户通过TcpServer设置三个核心回调（连接建立、消息到达、连接关闭），最终传递给EventLoop和TcpConnection。
+	(3)启动服务：Acceptor执行ready()（设置地址复用、绑定、监听），EventLoop进入loop()循环。
+	(4)事件处理：
+		1.epoll监听文件描述符,若监听套接字有事件(新连接),EventLoop调用handleNewConnection()创建TcpConnection并加入epoll监听
+		2.若连接套接字有事件（消息到达）,EventLoop调用handleMessage(),通过TcpConnection读取数据并触发onMessage回调
+		3.若连接关闭，EventLoop移除套接字监听并触发onClose回调
+
+
+>>>总结：ReactorV3 通过分层设计、回调机制和 RAII 实现了一个简洁高效的单线程 Reactor 模型，适合处理中小型并发场景
+
+>>>相当于V2的提升点：对Acceptor和EventLoop进行了一次封装,得到了TcpServer类
+
+>>>待改进的地方：单线程模型无法解决高并发问题,可以引入线程池进行解决
+
+
+============================================================================================================
+
+四、ReactorV4的整体逻辑
+ReactorV4 是一个基于 Reactor 模式的网络服务器框架，核心目标是实现高并发的 TCP 连接处理。其核心组件及交互逻辑如下：
+
+1.核心组件
+	(1)TcpServer：服务器入口，整合 Acceptor 和 EventLoop，负责启动服务器并绑定回调函数
+	(2)Acceptor：负责监听端口、接受新连接，封装了 socket 绑定、监听、接受连接的逻辑
+	(3)EventLoop：事件循环核心，基于 epoll 实现 I/O 多路复用，处理新连接、读写事件及任务调度
+	(4)TcpConnection：封装单个 TCP 连接，负责数据读写、连接状态管理，并绑定连接生命周期的回调函数
+	(5)Thread：线程封装，用于后续扩展多线程（当前代码中线程池基于此实现）
+	(6)Threadpool（隐含在测试代码中）：线程池，用于异步处理业务逻辑，避免阻塞 I/O 线程
+	
+2.代码执行流程
+	一、服务器初始化阶段（main 函数启动）
+	1.线程池初始化
+		执行 wd::Threadpool threadpool(4, 10);，创建包含 4 个工作线程、任务队列最大容量为 10 的线程池
+		调用 threadpool.start()，启动线程池：工作线程进入循环，阻塞等待任务队列中的任务（通过 Condition 等待 _notEmpty 信号）
+	2.TcpServer 初始化
+	执行 wd::TcpServer server(8000);，初始化服务器核心组件：
+		_acceptor：封装监听 socket，绑定端口 8000（默认 IP 为 0.0.0.0）
+		_loop：EventLoop 对象，关联 _acceptor，负责事件循环
+	3.注册回调函数
+	调用 server.setAllCallbacks(onConnection, onMessage, onClose)，将用户定义的三个回调函数（连接建立、消息到达、连接关闭）传递给 EventLoop，由其分发给后续创建的 TcpConnection
+	4.启动服务器
+	调用 server.start()，触发两个关键操作：
+		_acceptor.ready()：初始化监听 socket（设置地址 / 端口复用、绑定、监听）
+		_loop.loop()：启动事件循环，进入无限循环等待事件
+		
+	二、Acceptor 初始化细节（Acceptor::ready()）
+	1.设置 socket 选项
+		setReuseAddr(true)：通过 setsockopt 设置 SO_REUSEADDR，允许服务器重启时快速复用同一端口
+		setReusePort(true)：设置 SO_REUSEPORT，支持多进程 / 线程绑定同一端口（为后续多 Reactor 扩展预留）
+	2.绑定与监听
+		bind()：将监听 socket 与 _addr（端口 8000）绑定
+		listen()：将 socket 设为监听状态，backlog 为 10000（允许等待连接的最大队列长度）
+		
+	三、事件循环核心（EventLoop::loop()）
+	EventLoop 是整个框架的调度中心，通过 epoll 实现 I/O 多路复用，流程如下：
+	1.初始化 epoll 和唤醒机制
+		EventLoop 构造时创建 _epfd（epoll 实例）和 _eventfd（用于跨线程唤醒的文件描述符）
+		将 _acceptor.fd()（监听 socket）和 _eventfd 添加到 epoll 监听（EPOLLIN 事件）
+	2.进入循环（loop()）
+		执行 _isLooping = true，进入 while(_isLooping) 循环，通过 waitEpollFd() 等待事件	
+	3.等待事件（waitEpollFd()）
+		调用 epoll_wait(_epfd, ..., 5000)，阻塞等待事件（超时 5 秒）
+		若有事件触发（nready > 0），遍历 _evtArr 处理每个事件：
+		事件 1：监听 socket 有新连接（fd == _acceptor.fd()）：调用 handleNewConnection() 处理
+		事件 2：唤醒事件（fd == _eventfd）：调用 handleReadEvent() 清零计数器，再执行 doPendingFunctors() 处理异步任务
+		事件 3：客户端 socket 有数据（其他 fd）：调用 handleMessage(fd) 处理消息	
+	
+	四、新连接处理流程（handleNewConnection()）
+	当客户端通过 connect 发起连接时，监听 socket 触发 EPOLLIN 事件，流程如下：
+	1.接受连接
+		调用 _acceptor.accept()，通过 ::accept 获取客户端连接的 netfd（新的 socket 文件描述符）
+	2.注册客户端 socket 到 epoll
+		调用 addEpollReadEvent(netfd)，将 netfd 添加到 epoll 监听（EPOLLIN 事件）
+	3.创建 TcpConnection
+		实例化 TcpConnection（封装 netfd、本地 / 对端地址、EventLoop 指针）
+		为 TcpConnection 设置回调函数（_onConnection、_onMessage、_onClose，即用户注册的 onConnection 等）
+	4.管理连接
+		将 TcpConnection 存入 _conns 映射（fd -> TcpConnectionPtr），便于后续通过 fd 查找
+		调用 conn->handleNewConnectionCallback()，触发 onConnection 回调（打印连接成功日志）
+	
+	五、消息处理流程（handleMessage()）
+	当客户端发送数据时，客户端 socket 触发 EPOLLIN 事件，流程如下：
+	1.查找连接
+		通过 fd 在 _conns 中找到对应的 TcpConnection
+	2.判断连接状态
+	调用 isClosed()：通过 recvPeek 探测 socket 读取缓冲区，若返回 0 表示客户端断开连接
+		(1)连接断开：调用 handleCloseCallback()（触发 onClose 回调），从 epoll 和 _conns 中移除该 fd
+		(2)有数据到达：调用 handleMessageCallback()（触发 onMessage 回调）
+	3.业务逻辑处理（onMessage 回调）
+	(1)调用 conn->receive()：通过 SocketIO::readline 读取一行数据（基于 recvPeek 实现按行解析）
+	(2)创建 Mytask 对象（封装消息和连接），调用 threadpool.addTask(...) 将任务加入线程池队列
+		线程池的工作线程被 _notEmpty 信号唤醒，执行 Mytask::process()
+	4.异步发送响应（Mytask::process()）
+	业务处理完成后，调用 _conn->sendInLoop(response)：
+		(1)sendInLoop通过 _loop->runInLoop(...) 将发送任务(TcpConnection::send)投递到EventLoop的 _pendingFunctors队列
+		(2)调用 wakeup()：向 _eventfd 写入数据，触发 epoll 事件，唤醒 EventLoop 处理任务
+
+	六、跨线程任务处理（runInLoop 与 doPendingFunctors）
+	工作线程（计算线程）不能直接操作 socket（避免多线程竞态），需通过以下机制将任务交给 I/O 线程：
+	1.投递任务
+		runInLoop 将任务（如 send）加入 _pendingFunctors 队列（加锁保护），并调用 wakeup() 触发 _eventfd 事件
+	2.处理任务
+		EventLoop 被唤醒后，在 doPendingFunctors() 中：
+			(1)加锁将 _pendingFunctors 交换到局部变量 tmp（减少锁持有时间）
+			(2)遍历 tmp 执行所有任务（如调用 TcpConnection::send，通过 SocketIO::sendn 发送数据）
+
+	七、连接关闭流程
+	1.客户端主动关闭：isClosed() 检测到连接断开，触发 onClose 回调，从 epoll 和 _conns 中移除 fd
+	2.服务器主动关闭：调用 TcpConnection::shutdown()，通过 shutdownWrite 关闭 socket 写端，触发四次挥手
+
+>>>总结
+整个流程严格遵循 “I/O 线程负责事件调度，工作线程负责业务计算” 的分离原则：
+	1.EventLoop 作为 I/O 核心，通过 epoll 高效管理大量连接，避免阻塞
+	2.线程池承担耗时业务逻辑，通过 runInLoop 机制安全地将结果交回 I/O 线程发送，保证线程安全
+	3.各组件（Acceptor/TcpConnection/EventLoop）通过回调函数解耦，用户只需关注业务逻辑（onConnection/onMessage 等）
+	
+>>>相当于V3的提升点：加入了线程池处理任务,实现了多线程,能够很好的应对高并发问题
+
+
+============================================================================================================
+
+五、ReactorV5的整体逻辑
+ReactorV5 是基于 Reactor 模式的网络服务器框架，核心组件及逻辑如下：
+
+1. 核心组件及交互逻辑
+	(1)TcpServer：对外提供服务入口，组合 Acceptor（负责监听连接）和 EventLoop（事件循环），通过设置回调函数（连接建立 / 消息到达 / 连接关闭）处理业务逻辑
+	(2)Acceptor：封装监听套接字（Socket），负责绑定、监听端口，并通过 accept() 接收新连接，生成通信套接字
+	(3)EventLoop：Reactor 核心，通过 epoll 管理文件描述符（FD）事件（连接请求 / 数据读写），触发对应的回调函数
+	(4)TcpConnection：封装单个 TCP 连接，通过 Socket 和 SocketIO 处理数据读写，绑定连接生命周期的回调函数
+	(5)Threadpool：线程池，用于异步处理业务逻辑（如 TestTcpServer 中通过线程池处理消息，避免阻塞 IO 线程）
+	(6)辅助类：Noncopyable（禁止拷贝）、MutexLock/Condition（线程同步）、InetAddress（网络地址封装）等
+	
+2.代码执行流程
+	1. 初始化阶段：EchoServer 与核心组件创建
+	(1)入口：main() 函数
+		创建 EchoServer 对象，参数为端口（8000）、IP（0.0.0.0）、线程池大小（4）、任务队列容量（10）
+	(2)EchoServer 构造函数
+		1.初始化 线程池（Threadpool）：包含 4 个工作线程，任务队列最大容量 10
+		2.初始化 TcpServer：内部包含 Acceptor（监听套接字）和 EventLoop（事件循环）
+		3.绑定回调函数：将 onConnection（连接建立）、onMessage（消息到达）、onClose（连接关闭）三个回调函数注册到 TcpServer，最终传递给 EventLoop
+	
+	2. 启动阶段：线程池与事件循环启动
+	EchoServer::start()
+	(1)启动线程池：_threadpool.start()
+		1.线程池创建 4 个 Thread 对象，每个线程绑定 Threadpool::doTask 函数（循环从任务队列取任务执行）
+		2.调用 pthread_create 启动所有工作线程，线程进入阻塞状态（等待任务队列有任务）
+	(2)启动 TcpServer：_server.start()
+		调用 Acceptor::ready() 完成监听套接字初始化：
+		1.设置 SO_REUSEADDR 和 SO_REUSEPORT 选项（允许地址和端口重用）
+		2.绑定（bind）IP 和端口，开始监听（listen，backlog 为 10000）
+	(3)启动 EventLoop::loop()：进入事件循环，等待 IO 事件
+	
+	3. 事件循环：等待并处理 IO 事件
+	EventLoop::loop()
+	(1)循环执行 waitEpollFd()，通过 epoll_wait 监控文件描述符（FD）事件（超时时间 5000ms）
+	(2)初始监控的 FD：
+		1.监听套接字（Acceptor 的 FD）：用于接收新连接
+		2.eventfd：用于线程间唤醒（如计算线程通知 IO 线程发送数据）
+		
+	4. 处理新连接（客户端连接请求）
+	(1)触发条件：客户端发起连接，监听套接字触发 EPOLLIN 事件
+	(2)处理流程：
+		1.EventLoop::waitEpollFd() 检测到监听套接字事件，调用 handleNewConnection()
+		2.Acceptor::accept()：调用系统 accept 获取新连接的通信套接字（netfd）
+		3.将 netfd 添加到 epoll 监控（addEpollReadEvent(netfd)），关注读事件
+		4.创建 TcpConnection 对象（封装 netfd、SocketIO、本地 / 对端地址），并存储到 _conns 映射（fd -> TcpConnectionPtr）
+		5.触发连接建立回调：conn->handleNewConnectionCallback()，最终调用 EchoServer::onConnection，打印连接信息
+		
+	5. 处理客户端消息（数据读写）
+	(1)触发条件：客户端发送数据，通信套接字（netfd）触发 EPOLLIN 事件。
+	(2)处理流程：
+		1.EventLoop::waitEpollFd() 检测到通信套接字事件，调用 handleMessage(netfd)
+		2.通过 netfd 在 _conns 中找到对应的 TcpConnection 对象，判断连接是否关闭（isClosed() 通过 recvPeek 检测是否有数据，无数据则视为连接关闭）	
+		3.若连接未关闭，调用 handleMessageCallback()，最终触发 EchoServer::onMessage：
+			读取数据：conn->receive() 调用 SocketIO::readline 读取一行数据（基于 recvPeek 实现按行读取）
+			提交任务：创建 Mytask（包含消息和连接对象），通过 _threadpool.addTask 将任务加入线程池队列（任务为 Mytask::process）
+		4.线程池处理任务：
+		工作线程从任务队列（TaskQueue）中取出 Mytask，执行 process()：
+			1.生成响应（此处直接回显消息）
+			2.调用 _conn->sendInLoop(response)，通过 EventLoop::runInLoop 将发送操作投递到 IO 线程
+		5.IO 线程执行发送：
+		runInLoop 将发送回调（TcpConnection::send）加入 _pendingFunctors，并通过 eventfd 唤醒事件循环。
+		事件循环检测到 eventfd 事件，调用 doPendingFunctors() 执行所有待处理回调，最终通过 SocketIO::sendn 将数据发送给客户端
+	6. 处理连接关闭
+	(1)触发条件：客户端断开连接，recvPeek 读取到 0 字节（isClosed() 返回 true）
+	(2)处理流程：
+	handleMessage() 中调用 handleCloseCallback()，触发 EchoServer::onClose，打印关闭信息
+	从 epoll 中移除该 netfd（delEpollReadEvent），并从 _conns 映射中删除对应的 TcpConnection 对象（智能指针自动释放资源）	
+	
+	7.停止阶段：线程池与事件循环退出
+	(1)若需停止服务，EventLoop::unloop() 将 _isLooping 设为 false，退出事件循环
+	(2)线程池 stop() 操作：
+		1.等待任务队列清空后，设置 _isExit 为 true，通过 _taskque.wakeup() 唤醒所有阻塞的工作线程
+		2.调用 pthread_join 回收所有工作线程资源
+	
+>>>总结：ReactorV5 通过事件驱动、封装抽象和异步处理实现了高效的 TCP 服务器框架，相比 V4 可能在并发能力和代码健壮性上有显著提升
+		
+>>>可以改进的地方：Reactor 设计和简单的任务调度仍有优化空间，可通过多 Reactor、超时管理等进一步增强性能和灵活性		
